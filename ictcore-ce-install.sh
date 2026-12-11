@@ -586,7 +586,7 @@ if [[ -f "$LS_CONF" ]] && ! grep -q 'etc/freeswitch/local_stream/' "$LS_CONF"; t
     ok "local_stream.conf.xml: includes per-category Music on Hold streams"
 fi
 
-# mod_cdr_csv → ictcore template. cdr_etl.php parses this exact 16-field layout into
+# mod_cdr_csv → ictcore template. cdr_etl.php parses this exact 17-field layout into
 # ictfax.cdr_lega. Field 15 is ${call_direction} (the dialplan-exported business
 # direction: outbound on outbound-route legs, inbound on public DID legs) — NOT the
 # native SIP ${direction}, which is always "inbound" for the A-leg and mislabels CDRs.
@@ -601,11 +601,11 @@ cat > "$CDR_CSV_CONF" <<'CDRCSV'
   <templates>
     <!-- ICTCore unified CDR template — parsed by /usr/ictcore/scripts/cdr_etl.php
          into ictfax.cdr_lega (caller_number, destination, direction, call_type, ...) -->
-    <template name="ictcore">"${caller_id_name}","${caller_id_number}","${destination_number}","${context}","${start_stamp}","${answer_stamp}","${end_stamp}","${duration}","${billsec}","${hangup_cause}","${uuid}","${bleg_uuid}","${accountcode}","${last_app}","${call_direction}","${sip_network_ip}"</template>
+    <template name="ictcore">"${caller_id_name}","${caller_id_number}","${destination_number}","${context}","${start_stamp}","${answer_stamp}","${end_stamp}","${duration}","${billsec}","${hangup_cause}","${uuid}","${bleg_uuid}","${accountcode}","${last_app}","${call_direction}","${sip_network_ip}","${domain_name}"</template>
   </templates>
 </configuration>
 CDRCSV
-ok "cdr_csv.conf.xml: ictcore template installed (call_direction, legs=a)"
+ok "cdr_csv.conf.xml: ictcore template installed (call_direction, domain_name, legs=a)"
 
 # FreeSWITCH user directory — two-group domain declaration required by mod_voicemail.
 # mod_voicemail does a domain-scoped user lookup; voicemail users must live inside the
@@ -998,6 +998,7 @@ SCHEMA_FILES=(
     cdr_enriched_columns.sql
     extension_config.sql
     api_key.sql
+    integration_api.sql
 )
 
 # Idempotent: skip if base schema already loaded (account table is from database.sql).
@@ -1036,8 +1037,19 @@ CREATE TABLE IF NOT EXISTS login_attempt (
 
 -- #13 spool.cost column (referenced by transmission listing)
 ALTER TABLE spool ADD COLUMN IF NOT EXISTS cost DECIMAL(10,4) DEFAULT 0;
+
+-- tenant default outbound caller ID (a DID the tenant owns; read by Tenant + FpbxDomain)
+ALTER TABLE tenant ADD COLUMN IF NOT EXISTS outbound_caller_id VARCHAR(32) NULL DEFAULT NULL;
 SQLFIX
-ok "Post-schema hardening applied (login_attempt, spool.cost)"
+ok "Post-schema hardening applied (login_attempt, spool.cost, tenant.outbound_caller_id)"
+
+# Integration API v1 + webhooks + rating columns: idempotent, so it also runs on upgrades
+# (the migration list above only loads on a fresh schema).
+if [[ -f "$DB_DIR/integration_api.sql" ]]; then
+    mysql -u root -p"${MARIADB_ROOT_PASS}" ictfax < "$DB_DIR/integration_api.sql" 2>/tmp/mysql-fix.err \
+        && ok "Loaded: integration_api.sql" \
+        || warn "Errors loading integration_api.sql: $(tail -3 /tmp/mysql-fix.err | tr '\n' ' ')"
+fi
 
 # Seed role+admin data — only if usr table is empty (avoids duplicate-key on re-run).
 USR_COUNT=$(mysql -u root -p"${MARIADB_ROOT_PASS}" -N -B -e "SELECT COUNT(*) FROM ictfax.usr;" 2>/dev/null || echo 0)
@@ -1711,6 +1723,20 @@ else
 CRON
     chmod 644 "$CDR_CRON"
     ok "CDR ETL cron installed at $CDR_CRON (runs at :05 every hour)"
+fi
+
+# Webhook delivery worker — sends queued Integration API webhook events every minute and
+# purges delivery history hourly. Single-instance via flock inside the script.
+WEBHOOK_CRON=/etc/cron.d/ictcore-webhooks
+if [[ -f "$WEBHOOK_CRON" ]]; then
+    ok "Webhook worker cron already present at $WEBHOOK_CRON"
+else
+    cat > "$WEBHOOK_CRON" <<'CRON'
+# ICTPBX — deliver queued webhook events every minute
+* * * * * ictcore /usr/bin/php /usr/ictcore/scripts/webhook_worker.php 2>&1 | grep -v "imagick" >> /var/log/ictcore/webhooks.log
+CRON
+    chmod 644 "$WEBHOOK_CRON"
+    ok "Webhook worker cron installed at $WEBHOOK_CRON (every minute)"
 fi
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

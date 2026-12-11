@@ -8,6 +8,7 @@
  *   5 start_stamp         6 answer_stamp       7 end_stamp            8 duration
  *   9 billsec            10 hangup_cause      11 uuid                12 bleg_uuid
  *  13 accountcode        14 last_app          15 call_direction      16 sip_network_ip
+ *  17 domain_name (the calling user's SIP domain: identifies the tenant for rating)
  *
  * Field 15 is the dialplan-exported ${call_direction} (outbound on outbound-route
  * legs, inbound on public DID legs). When empty/invalid (e.g. ext-to-ext bridge),
@@ -125,6 +126,7 @@ function parse_row(string $line): ?array {
     'last_app'         => utf8s($f[13] ?? ''),
     'direction'        => $direction,
     'remote_ip'        => utf8s($f[15] ?? ''),
+    'sip_domain'       => strtolower(utf8s($f[16] ?? '')) ?: null,
   ];
 }
 
@@ -138,8 +140,8 @@ function ingest_file(\mysqli $db, string $path, int $start_offset, string $local
   $stmt_a = $db->prepare(
     "INSERT INTO cdr_lega
        (call_id, caller_number, destination, context, direction, call_type, remote_ip, last_app,
-        start_time, answer_time, end_time, duration, billsec, hangup_cause, domain)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        start_time, answer_time, end_time, duration, billsec, hangup_cause, domain, sip_domain)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON DUPLICATE KEY UPDATE call_id = call_id"
   );
   $stmt_b = $db->prepare(
@@ -161,12 +163,12 @@ function ingest_file(\mysqli $db, string $path, int $start_offset, string $local
 
     $call_type = classify_type($r['last_app'], $r['destination'], $r['context']);
 
-    $a_types = 'sssssssssssiiss';
+    $a_types = 'sssssssssssiisss';
     $a_vals  = [
       $r['uuid'], $r['caller_number'], $r['destination'], $r['context'],
       $r['direction'], $call_type, $r['remote_ip'], $r['last_app'],
       $r['start_time'], $r['answer_time'], $r['end_time'],
-      $r['duration'], $r['billsec'], $r['hangup_cause'], $local_domain,
+      $r['duration'], $r['billsec'], $r['hangup_cause'], $local_domain, $r['sip_domain'],
     ];
     $stmt_a->bind_param($a_types, ...$a_vals);
     $stmt_a->execute();

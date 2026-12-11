@@ -161,6 +161,27 @@ class FpbxDomain
 
     self::migrate_legacy_directory_files($pdo);
 
+    // Each tenant's default outbound caller ID, carried as a domain variable so every
+    // extension in the domain inherits it. Re-checked against the tenant's DIDs on each
+    // write; a number it no longer owns is left out. See OutboundCallerId.
+    $tenant_cids = [];
+    try {
+      $map = $pdo->query("SELECT domain_uuid, domain_name FROM v_domains")->fetchAll(\PDO::FETCH_KEY_PAIR);
+      $res = DB::query('tenant',
+        "SELECT tenant_id, fpbx_domain_uuid, outbound_caller_id FROM tenant
+          WHERE outbound_caller_id IS NOT NULL AND outbound_caller_id <> ''");
+      while ($res && ($t = mysqli_fetch_assoc($res))) {
+        $name = $map[$t['fpbx_domain_uuid']] ?? null;
+        $cid  = OutboundCallerId::resolve($t['tenant_id'], $t['outbound_caller_id']);
+        if ($name !== null && $cid !== null) {
+          $tenant_cids[$name] = $cid;
+        }
+      }
+    } catch (\Throwable $e) {
+      // Column missing until the migration runs; extensions then use their own or the trunk's.
+      Corelog::log('Directory wrapper: tenant caller IDs unavailable: ' . $e->getMessage(), Corelog::WARNING);
+    }
+
     $dial = '{presence_id=${dialed_user}@${dialed_domain}}${sofia_contact(*/${dialed_user}@${dialed_domain})}';
     // allow-empty-password=false: sofia otherwise lets anyone authenticate (any password)
     // as a user with no password -- every voicemail user (vm-password only) and any
@@ -175,11 +196,17 @@ class FpbxDomain
         if (!is_dir($d)) { @mkdir($d, 0755, true); }
       }
       $safe_name = htmlspecialchars((string)$domain_name, ENT_XML1, 'UTF-8');
+      $vars = isset($tenant_cids[$domain_name])
+        ? '    <variables>' . "\n"
+          . '      <variable name="ictpbx_tenant_cid" value="' . htmlspecialchars($tenant_cids[$domain_name], ENT_XML1, 'UTF-8') . '"/>' . "\n"
+          . '    </variables>' . "\n"
+        : '';
       $xml .= '  <domain name="' . $safe_name . '">' . "\n"
             . '    <params>' . "\n"
             . '      <param name="dial-string" value="' . htmlspecialchars($dial, ENT_XML1, 'UTF-8') . '"/>' . "\n"
             . '      <param name="allow-empty-password" value="false"/>' . "\n"
             . '    </params>' . "\n"
+            . $vars
             . '    <groups>' . "\n"
             . '      <group name="default"><users>' . "\n"
             . '        <X-PRE-PROCESS cmd="include" data="' . $ext_dir . '/*.xml"/>' . "\n"

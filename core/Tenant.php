@@ -36,7 +36,8 @@ class Tenant {
       'daily_limit',
       'monthly_limit',
       'credit_alert_threshold',
-      'max_concurrent_calls'
+      'max_concurrent_calls',
+      'outbound_caller_id'
   );
   private static $read_only = array(
       'tenant_id',
@@ -89,6 +90,12 @@ class Tenant {
 
   /** @var integer */
   public $max_concurrent_calls = 0;
+
+  /** @var string default outbound caller ID: a DID this tenant owns (see OutboundCallerId) */
+  public $outbound_caller_id = null;
+
+  /** @var string default outbound caller ID as loaded, to detect a change on save */
+  private $_orig_outbound_caller_id = null;
 
   /** @var integer */
   public $owner_id = null;
@@ -217,6 +224,8 @@ class Tenant {
       $this->monthly_limit = $data['monthly_limit'];
       $this->credit_alert_threshold = $data['credit_alert_threshold'] ?? 0;
       $this->max_concurrent_calls = $data['max_concurrent_calls'] ?? 0;
+      $this->outbound_caller_id = $data['outbound_caller_id'] ?? null;
+      $this->_orig_outbound_caller_id = $this->outbound_caller_id;
       $this->daily_sent = $data['daily_sent'];
       $this->monthly_sent = $data['monthly_sent'];
       $this->assigned_daily = $data['assigned_daily'];
@@ -321,6 +330,21 @@ class Tenant {
 
   public function save()
   {
+    // Default outbound caller ID must be one of this tenant's own DIDs. A new tenant
+    // owns none yet, so it can only be set once DIDs are assigned.
+    $cid = trim((string)$this->outbound_caller_id);
+    if ($cid === '') {
+      // Empty string, not null: DB::update skips null columns, so null would never clear it.
+      $this->outbound_caller_id = '';
+    } else {
+      $owned = OutboundCallerId::resolve($this->tenant_id, $cid);
+      if ($owned === null) {
+        throw new CoreException(422, "Outbound caller ID $cid is not a DID assigned to this tenant.");
+      }
+      $this->outbound_caller_id = $owned;
+    }
+    $cid_changed = ((string)$this->outbound_caller_id !== (string)$this->_orig_outbound_caller_id);
+
     $data = array(
         'tenant_id' => $this->tenant_id,
         'first_name' => $this->first_name,
@@ -336,7 +360,8 @@ class Tenant {
         'daily_limit' => $this->daily_limit,
         'monthly_limit' => $this->monthly_limit,
         'credit_alert_threshold' => $this->credit_alert_threshold,
-        'max_concurrent_calls' => $this->max_concurrent_calls
+        'max_concurrent_calls' => $this->max_concurrent_calls,
+        'outbound_caller_id' => $this->outbound_caller_id
     );
 
     if (isset($data['tenant_id']) && !empty($data['tenant_id'])) {
@@ -352,6 +377,11 @@ class Tenant {
       $activity = new Activity();
       $activity->userlogs("Add New Tenant $this->company");
       Corelog::log("New Tenant created: $this->tenant_id", Corelog::CRUD);
+      Webhook::emit($this->tenant_id, 'customer.created', array(
+        'customer_id' => (string)$this->tenant_id,
+        'company'     => $this->company,
+        'email'       => $this->email,
+      ));
     }
 
     // Only sync permissions when the caller explicitly provided them.
@@ -370,6 +400,17 @@ class Tenant {
           $pResult = DB::update(self::$link_permission, $pData, false);
         }
       }
+    }
+
+    // The default reaches FreeSWITCH as a variable on the tenant's directory domain.
+    if ($cid_changed) {
+      FpbxDomain::write_directory_wrapper();
+      try {
+        Realtime::run_cmd('reloadxml');
+      } catch (\Throwable $e) {
+        Corelog::log('Tenant caller ID reloadxml failed: ' . $e->getMessage(), Corelog::WARNING);
+      }
+      $this->_orig_outbound_caller_id = $this->outbound_caller_id;
     }
 
     return $result;

@@ -30,6 +30,14 @@ class Api
   {
     try {
       $oUser = User::authenticate($credentials, $auth_type);
+      // A key with Integration API scopes or a customer pin is limited to /api/v1, where
+      // those limits are enforced. On the portal endpoints it would act with its owner's
+      // full rights -- an admin key "limited to one customer" could read every tenant.
+      if ($oUser instanceof User && ApiKey::is_key_auth() && !($this instanceof ApiV1)
+          && (ApiKey::current_pin() !== null || !empty(ApiKey::current_scopes()))) {
+        Corelog::log('Scoped API key refused on a portal endpoint', Corelog::WARNING);
+        return false;
+      }
       if ($oUser instanceof User) {
         do_login($oUser);
         $this->oUser = $oUser;
@@ -148,7 +156,7 @@ class Api
       // Initialize the server
       $this->interface_type = 'rest';
       $realm = Conf::get('company:name', 'ICTCore') . ' :: REST API Server';
-      $this->oInterface = new RestServer('production', $realm); // debug / production
+      $this->oInterface = new ApiRestServer('production', $realm); // debug / production
       $this->oInterface->root = $root_path;
       $this->oInterface->cacheDir = $path_cache; // set folder for rest server url mapping
       $this->oInterface->jsonAssoc = true; // always get associated array for POST data
@@ -186,6 +194,7 @@ class Api
       error_log("ICTCore API non-int error code: " . var_export($code, true) . " message=" . $message);
       $code = 500;
     }
+    // ApiRestServer renders /v1 errors in the v1 shape.
     $this->oInterface->handleError($code, $message);
   }
 

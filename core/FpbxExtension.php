@@ -63,6 +63,8 @@ class FpbxExtension
   public $linked_user_id                          = null;
   /** Number this extension was loaded with, so a renumber can follow its account row. */
   private $_orig_extension                        = null;
+  /** Outbound caller ID as loaded, so an unchanged legacy value does not block a save. */
+  private $_orig_outbound_cid                     = null;
 
   public function __construct($extension_uuid = null)
   {
@@ -89,6 +91,7 @@ class FpbxExtension
     // Remember the number this extension was loaded with, so a renumber can still find
     // the ICTCore account row filed under the old one. See sync_ictcore_account().
     $this->_orig_extension = $this->extension;
+    $this->_orig_outbound_cid = $this->outbound_caller_id_number;
     // Cross-query linked user from MariaDB account
     if (!empty($this->extension)) {
       $res  = \ICT\Core\DB::query('account',
@@ -162,6 +165,21 @@ class FpbxExtension
       $b19_row = mysqli_fetch_assoc($b19_chk);
       if ((int)($b19_row['cnt'] ?? 0) > 0) {
         throw new CoreException(409, "Extension {$this->extension} is already assigned as a DID number in this tenant.");
+      }
+    }
+
+    // Outbound caller ID must be a DID this tenant owns -- see OutboundCallerId. A value
+    // loaded unchanged from an older record is kept but never presented, so it cannot
+    // block saving the rest of the extension.
+    $cid = trim((string)$this->outbound_caller_id_number);
+    if ($cid === '') {
+      $this->outbound_caller_id_number = null;
+    } else {
+      $owned = OutboundCallerId::resolve($this->owner_tenant_id(), $cid);
+      if ($owned !== null) {
+        $this->outbound_caller_id_number = $owned;
+      } else if ($cid !== trim((string)$this->_orig_outbound_cid)) {
+        throw new CoreException(422, "Outbound caller ID $cid is not a DID assigned to this tenant.");
       }
     }
 
@@ -362,6 +380,13 @@ class FpbxExtension
     $pass = htmlspecialchars($this->password ?? '', ENT_XML1);
     $name = htmlspecialchars($this->effective_caller_id_name ?: $this->extension, ENT_XML1);
 
+    // Outbound caller ID, re-checked on every write so a DID the tenant no longer owns
+    // stops being presented. Outbound routes read it; absent, they fall back to the
+    // tenant default and then the trunk's own caller ID.
+    $out_cid = OutboundCallerId::resolve($this->owner_tenant_id(), $this->outbound_caller_id_number);
+    $cid_var = ($out_cid === null) ? ''
+      : '    <variable name="ictpbx_outbound_cid" value="' . htmlspecialchars($out_cid, ENT_XML1) . '"/>' . "\n";
+
     // Follow Me overrides how this user is reached: instead of the domain's default
     // sofia_contact lookup, ring the configured destinations. Absent or disabled, the
     // param is omitted and the user inherits the domain default.
@@ -379,6 +404,7 @@ class FpbxExtension
       '    <variable name="user_context" value="ictcore"/>' . "\n" .
       '    <variable name="effective_caller_id_name" value="' . $name . '"/>' . "\n" .
       '    <variable name="effective_caller_id_number" value="' . $ext . '"/>' . "\n" .
+      $cid_var .
       '  </variables>' . "\n" .
       '</user>' . "\n"
     );
@@ -401,6 +427,25 @@ class FpbxExtension
     } catch (\Throwable $e) {
       Corelog::log('Follow Me reloadxml failed: ' . $e->getMessage(), Corelog::WARNING);
     }
+  }
+
+  /**
+   * Rewrite this extension's directory entry without reloading FreeSWITCH, for callers
+   * that refresh many extensions and reload once (see OutboundCallerId::resync()).
+   */
+  public function resync_directory(): void
+  {
+    $this->sync_fs_directory();
+  }
+
+  /** Tenant that owns this extension: its domain's tenant, else the creating user's. */
+  private function owner_tenant_id(): ?int
+  {
+    $tid = FpbxDomain::get_tenant_id($this->domain_uuid);
+    if ($tid === null && !empty($this->tenant_id)) {
+      $tid = (int)$this->tenant_id;
+    }
+    return $tid;
   }
 
   /**

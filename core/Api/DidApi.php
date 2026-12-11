@@ -169,6 +169,12 @@ class DidApi extends Api
       }
     }
 
+    // A caller ID saved earlier for this number becomes valid now the tenant owns it.
+    \ICT\Core\OutboundCallerId::resync();
+    \ICT\Core\Webhook::emit($tenant_id, 'did.assigned', array(
+      'did_id' => (string)$account_id, 'number' => (string)$phone, 'customer_id' => (string)$tenant_id,
+    ));
+
     return ['id' => $account_id, 'phone' => $phone, 'tenant_id' => $tenant_id];
   }
 
@@ -226,6 +232,16 @@ class DidApi extends Api
         "UPDATE dialplan SET source='%src%' WHERE destination='%phone%'",
         ['src' => $new_source, 'phone' => $did['phone']]
       );
+    }
+
+    // A DID moved to another tenant or deactivated may no longer be presented as caller ID.
+    if (isset($data['tenant_id']) || isset($data['active'])) {
+      \ICT\Core\OutboundCallerId::resync();
+    }
+    if (isset($data['tenant_id'])) {
+      \ICT\Core\Webhook::emit((int)$data['tenant_id'], 'did.assigned', array(
+        'did_id' => (string)$account_id, 'number' => (string)$did['phone'], 'customer_id' => (string)(int)$data['tenant_id'],
+      ));
     }
 
     return true;
@@ -314,6 +330,9 @@ class DidApi extends Api
 
     // Delete the DID
     DB::query('account', "DELETE FROM account WHERE account_id='$account_id'");
+
+    // Stop presenting the deleted number as anyone's outbound caller ID.
+    \ICT\Core\OutboundCallerId::resync();
 
     return true;
   }

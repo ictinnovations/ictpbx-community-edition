@@ -172,11 +172,32 @@ class Receivefax extends Program
 
     if ($result == 'success' && empty($error) && $pages > 0) {
       $this->result['pages'] = $pages;
+      $this->emit_received($pages);
       return Transmission::STATUS_COMPLETED;
     } else {
       $this->result['result'] = 'error';
       $this->result['error'] = $error;
       return Transmission::STATUS_FAILED;
+    }
+  }
+
+  /**
+   * Tell webhook subscribers a fax arrived. Only reads the transmission; any failure
+   * is swallowed so the receive pipeline is never affected.
+   */
+  private function emit_received($pages)
+  {
+    try {
+      $oT  = $this->oTransmission;
+      $tid = !empty($oT->tenant_id) ? (int)$oT->tenant_id : (!empty($this->tenant_id) ? (int)$this->tenant_id : null);
+      \ICT\Core\Webhook::emit($tid, 'fax.received', array(
+        'transmission_id' => (string)$oT->transmission_id,
+        'from'            => isset($oT->oContact) ? (string)$oT->oContact->phone : null,
+        'to'              => isset($oT->oAccount) ? (string)$oT->oAccount->phone : null,
+        'pages'           => (int)$pages,
+      ));
+    } catch (\Throwable $e) {
+      // never let a notification affect fax delivery
     }
   }
 

@@ -27,7 +27,7 @@ class ApiKeyApi extends Api
     $scope = $this->_key_scope();
 
     $sql = "SELECT api_key_id, tenant_id, usr_id, name, key_prefix, rate_limit,
-                   active, expires, last_used, created
+                   active, expires, last_used, created, scopes, pin_tenant_id
             FROM api_key
             WHERE $scope
             ORDER BY api_key_id DESC";
@@ -35,6 +35,7 @@ class ApiKeyApi extends Api
     $res  = DB::query('api_key', $sql);
     $rows = array();
     while ($res && $row = mysqli_fetch_assoc($res)) {
+      $row['scopes'] = ApiKey::parse_scopes($row['scopes']);
       $rows[] = $row;
     }
     return $rows;
@@ -50,6 +51,7 @@ class ApiKeyApi extends Api
   {
     $this->_authorize('api');
     $this->_deny_key_auth();
+    $this->_deny_end_user();
 
     $name = isset($data['name']) ? trim((string) $data['name']) : '';
     if ($name === '') {
@@ -66,13 +68,17 @@ class ApiKeyApi extends Api
 
     $expires = $this->_clean_expires(isset($data['expires']) ? $data['expires'] : null);
 
+    $scopes = $this->_clean_scopes(isset($data['scopes']) ? $data['scopes'] : array());
+    $pin    = $this->_clean_pin(isset($data['pin_tenant_id']) ? $data['pin_tenant_id'] : null);
+
     $key = ApiKey::generate();
 
     $sql = "INSERT INTO api_key
-              (tenant_id, usr_id, name, key_prefix, key_hash, rate_limit, active, expires)
+              (tenant_id, usr_id, name, key_prefix, key_hash, rate_limit, active, expires, scopes, pin_tenant_id)
             VALUES
               (%tenant_id%, %usr_id%, '%name%', '%key_prefix%', '%key_hash%', %rate_limit%, 1, "
-            . ($expires === null ? 'NULL' : "'%expires%'") . ")";
+            . ($expires === null ? 'NULL' : "'%expires%'") . ", '%scopes%', "
+            . ($pin === null ? 'NULL' : (int) $pin) . ")";
 
     $values = array(
       'tenant_id'  => (int) $this->oUser->tenant_id,
@@ -80,7 +86,8 @@ class ApiKeyApi extends Api
       'name'       => $name,
       'key_prefix' => $key['prefix'],
       'key_hash'   => $key['hash'],
-      'rate_limit' => $rate_limit
+      'rate_limit' => $rate_limit,
+      'scopes'     => implode(',', $scopes)
     );
     if ($expires !== null) {
       $values['expires'] = $expires;
@@ -95,6 +102,8 @@ class ApiKeyApi extends Api
       'key_prefix' => $key['prefix'],
       'rate_limit' => $rate_limit,
       'expires'    => $expires,
+      'scopes'     => $scopes,
+      'pin_tenant_id' => $pin,
       'api_key'    => $key['plain']
     );
   }
@@ -136,6 +145,16 @@ class ApiKeyApi extends Api
       $values['active'] = empty($data['active']) ? 0 : 1;
     }
 
+    if (array_key_exists('scopes', $data)) {
+      $set[] = "scopes = '%scopes%'";
+      $values['scopes'] = implode(',', $this->_clean_scopes($data['scopes']));
+    }
+
+    if (array_key_exists('pin_tenant_id', $data)) {
+      $pin = $this->_clean_pin($data['pin_tenant_id']);
+      $set[] = "pin_tenant_id = " . ($pin === null ? 'NULL' : (int) $pin);
+    }
+
     if (array_key_exists('expires', $data)) {
       $expires = $this->_clean_expires($data['expires']);
       if ($expires === null) {
@@ -173,7 +192,74 @@ class ApiKeyApi extends Api
     return array('api_key_id' => $api_key_id, 'deleted' => true);
   }
 
+  /**
+   * The last 100 Integration API requests made with a key.
+   *
+   * @url GET /api_keys/$api_key_id/requests
+   */
+  public function requests($api_key_id)
+  {
+    $this->_authorize('api');
+    $api_key_id = $this->_owned_key_id($api_key_id);
+
+    $res = DB::query('api_request_log',
+      "SELECT request_id, method, path, status, duration_ms, ip, created
+         FROM api_request_log WHERE api_key_id = %api_key_id%
+        ORDER BY request_log_id DESC LIMIT 100",
+      array('api_key_id' => $api_key_id));
+    $rows = array();
+    while ($res && $row = mysqli_fetch_assoc($res)) {
+      $rows[] = $row;
+    }
+    return $rows;
+  }
+
   // ───────────────────────── helpers ─────────────────────────
+
+  /**
+   * Integrations are an organisation-level decision: only administrators and customer
+   * admins may create keys. End users keep managing any keys they made earlier.
+   */
+  protected function _deny_end_user()
+  {
+    if (!\ICT\Core\can_access('super_admin') && (string) $this->oUser->is_tenant !== '1') {
+      throw new CoreException(403, 'Only administrators and customer admins can create API keys');
+    }
+  }
+
+  /** Validate Integration API v1 scopes; accepts an array or a comma-separated string. */
+  protected function _clean_scopes($scopes)
+  {
+    $list = is_array($scopes) ? $scopes : ApiKey::parse_scopes($scopes);
+    $out  = array();
+    foreach ($list as $scope) {
+      $scope = trim((string) $scope);
+      if ($scope === '') {
+        continue;
+      }
+      if (!in_array($scope, \ICT\Core\ApiV1::SCOPES, true)) {
+        throw new CoreException(412, "Unknown scope: $scope");
+      }
+      $out[] = $scope;
+    }
+    return array_values(array_unique($out));
+  }
+
+  /** Only an administrator's key may be pinned to one customer. */
+  protected function _clean_pin($pin)
+  {
+    if ($pin === null || $pin === '' || (int) $pin === 0) {
+      return null;
+    }
+    if (!\ICT\Core\can_access('super_admin')) {
+      throw new CoreException(403, 'Only administrators can pin a key to a customer');
+    }
+    $pin = (int) $pin;
+    if (!DB::query_result('tenant', "SELECT tenant_id FROM tenant WHERE tenant_id = $pin", 'tenant_id')) {
+      throw new CoreException(412, 'Customer not found');
+    }
+    return $pin;
+  }
 
   /**
    * Caller-scoped SQL WHERE fragment.

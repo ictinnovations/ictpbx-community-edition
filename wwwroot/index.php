@@ -34,6 +34,11 @@ try {
 } catch (Exception $e) {
   // send error
   $oApi->send_error($e->getCode(), $e->getMessage());
+} catch (\Throwable $e) {
+  // PHP errors (TypeError, ...) are not Exceptions: answer with a JSON 500 instead of a
+  // fatal, and keep the detail in the log rather than the response.
+  error_log('ICTCore API error: ' . get_class($e) . ': ' . $e->getMessage() . ' at ' . $e->getFile() . ':' . $e->getLine());
+  $oApi->send_error(500, 'Internal server error');
 }
 
 exit();

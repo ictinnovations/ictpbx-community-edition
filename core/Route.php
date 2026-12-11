@@ -283,9 +283,10 @@ class Route
     $gateway_name = $prov['name'];
 
     // Carriers (e.g. Commio/SignalWire) reject outbound calls whose caller-ID is not
-    // a DID owned on that trunk's account (403 Forbidden). Pin the trunk's authorized
-    // DID on the outbound leg so the egress CLI is always one the carrier accepts,
-    // regardless of the dialing extension's effective_caller_id_number. Digits/+ only.
+    // a DID owned on that trunk's account (403 Forbidden), and only give full STIR/SHAKEN
+    // attestation to numbers they own. The trunk's authorized DID is the fallback whenever
+    // no tenant-owned caller ID applies, so the egress CLI is never the bare extension
+    // number. Digits/+ only.
     $cid = isset($prov['outbound_caller_id'])
       ? preg_replace('/[^0-9+]/', '', (string) $prov['outbound_caller_id'])
       : '';
@@ -296,19 +297,37 @@ class Route
     $gw    = $e($gateway_name);
     $pfx   = $e($prefix);
 
-    $cid_actions = '';
-    if ($cid !== '') {
-      $cid_e = $e($cid);
-      $cid_actions  = "      <action application=\"set\" data=\"effective_caller_id_number={$cid_e}\"/>\n";
-      $cid_actions .= "      <action application=\"set\" data=\"effective_caller_id_name={$cid_e}\"/>\n";
-    }
+    // A tenant may present its own DID instead: the calling extension's outbound caller
+    // ID, else its tenant's default. Both reach the channel as directory variables that
+    // ICTCore writes only after checking the tenant owns the number (OutboundCallerId).
+    // FreeSWITCH queues actions in condition order, so the later condition wins: trunk,
+    // then tenant default, then extension. break="never" keeps each one optional.
+    $set_cid = function($value) {
+      return "      <action application=\"set\" data=\"effective_caller_id_number={$value}\"/>\n"
+           . "      <action application=\"set\" data=\"effective_caller_id_name={$value}\"/>\n";
+    };
+    $set_anti = function($value) {
+      return "      <anti-action application=\"set\" data=\"effective_caller_id_number={$value}\"/>\n"
+           . "      <anti-action application=\"set\" data=\"effective_caller_id_name={$value}\"/>\n";
+    };
+    $owned = '^[0-9]{7,15}$';
 
     $xml  = '<?xml version="1.0" encoding="utf-8"?>' . "\n";
     $xml .= '<include>' . "\n";
     $xml .= "  <extension name=\"{$label}\" continue=\"false\">\n";
     $xml .= "    <condition field=\"destination_number\" expression=\"{$regex}\">\n";
     $xml .= "      <action application=\"export\" data=\"call_direction=outbound\" inline=\"true\"/>\n";
-    $xml .= $cid_actions;
+    $xml .= "    </condition>\n";
+    $xml .= "    <condition field=\"\${ictpbx_tenant_cid}\" expression=\"{$owned}\" break=\"never\">\n";
+    $xml .= $set_cid('${ictpbx_tenant_cid}');
+    if ($cid !== '') {
+      $xml .= $set_anti($e($cid));
+    }
+    $xml .= "    </condition>\n";
+    $xml .= "    <condition field=\"\${ictpbx_outbound_cid}\" expression=\"{$owned}\" break=\"never\">\n";
+    $xml .= $set_cid('${ictpbx_outbound_cid}');
+    $xml .= "    </condition>\n";
+    $xml .= "    <condition field=\"destination_number\" expression=\"{$regex}\">\n";
     $xml .= "      <action application=\"unset\" data=\"call_timeout\"/>\n";
     $xml .= "      <action application=\"bridge\" data=\"sofia/gateway/{$gw}/{$pfx}\$1\"/>\n";
     $xml .= "      <action application=\"hangup\"/>\n";

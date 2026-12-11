@@ -160,6 +160,36 @@ class FpbxExtensionApi extends Api
   }
 
   /**
+   * DIDs an extension may present as its outbound caller ID, plus the tenant default
+   * used when it sets none. For an existing extension pass extension_uuid; otherwise
+   * the caller's own tenant applies.
+   *
+   * @url GET /fpbx_extensions/caller_ids
+   */
+  public function caller_ids($query = [])
+  {
+    $this->_authorize_pbx('fpbx_extension');
+    $tenant_id = $this->oUser->tenant_id;
+    if (!empty($query['extension_uuid'])) {
+      $oExt = new FpbxExtension($query['extension_uuid']);
+      $this->_assert_pbx_domain($oExt);
+      $tenant_id = \ICT\Core\FpbxDomain::get_tenant_id($oExt->domain_uuid) ?? $tenant_id;
+    }
+
+    $list = [];
+    foreach (\ICT\Core\OutboundCallerId::owned($tenant_id) as $number => $phone) {
+      // PHP turns digit-string array keys into ints; the API returns numbers as strings.
+      $list[] = ['number' => (string)$number, 'phone' => $phone];
+    }
+    $res = \ICT\Core\DB::query('tenant',
+      "SELECT outbound_caller_id FROM tenant WHERE tenant_id = %tid%", ['tid' => (int)$tenant_id]);
+    $row = $res ? mysqli_fetch_assoc($res) : null;
+    $default = $row ? \ICT\Core\OutboundCallerId::resolve($tenant_id, $row['outbound_caller_id'] ?? '') : null;
+
+    return ['caller_ids' => $list, 'tenant_default' => $default];
+  }
+
+  /**
    * @url GET /fpbx_extensions/available_for_fax
    */
   public function available_for_fax($query = [])
