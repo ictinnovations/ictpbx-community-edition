@@ -130,6 +130,11 @@ jobs:
         # the lines that explain a failure are not pushed out of the tail.
         run: |
           docker exec ictpbx-ci supervisorctl status || true
+          # A php-fpm that dies at start leaves nothing in the logs; run it once
+          # in the foreground to print why.
+          if ! docker exec ictpbx-ci supervisorctl status php-fpm 2>/dev/null | grep -q RUNNING; then
+            docker exec ictpbx-ci timeout 5 /usr/sbin/php-fpm --nodaemonize 2>&1 | tail -20 || true
+          fi
           docker logs ictpbx-ci 2>&1 | grep -vE '\[(NOTICE|INFO|DEBUG)\]' | tail -200
 
       - name: Tear down
