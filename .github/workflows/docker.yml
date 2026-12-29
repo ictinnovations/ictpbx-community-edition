@@ -92,16 +92,19 @@ jobs:
 
       - name: Check FreeSWITCH, the SIP profiles and call queues
         run: |
+          # FreeSWITCH keeps loading modules after the SIP profiles are up, so
+          # the module checks retry inside the same loop.
           for i in $(seq 1 30); do
             out=$(docker exec ictpbx-ci ictpbx-fs-cli -x 'sofia status' 2>/dev/null || true)
-            if echo "$out" | grep -q 'webrtc.*RUNNING' && echo "$out" | grep -q 'ictcore.*RUNNING'; then
-              echo "$out"; break
+            cc=$(docker exec ictpbx-ci ictpbx-fs-cli -x 'module_exists mod_callcenter' 2>/dev/null || true)
+            vm=$(docker exec ictpbx-ci ictpbx-fs-cli -x 'module_exists mod_voicemail' 2>/dev/null || true)
+            if echo "$out" | grep -q 'webrtc.*RUNNING' && echo "$out" | grep -q 'ictcore.*RUNNING' \
+               && echo "$cc" | grep -q true && echo "$vm" | grep -q true; then
+              echo "$out"; echo "mod_callcenter: $cc  mod_voicemail: $vm"; break
             fi
-            [ "$i" -eq 30 ] && { echo "$out"; echo "SIP profiles never came up"; exit 1; }
+            [ "$i" -eq 30 ] && { echo "$out"; echo "mod_callcenter: $cc  mod_voicemail: $vm"; echo "FreeSWITCH never became ready"; exit 1; }
             sleep 10
           done
-          docker exec ictpbx-ci ictpbx-fs-cli -x 'module_exists mod_callcenter' | grep -q true
-          docker exec ictpbx-ci ictpbx-fs-cli -x 'module_exists mod_voicemail' | grep -q true
 
       # Throw the container away and start a new one on the same volumes: same
       # signing key, and the admin password from the first boot still works.
@@ -132,7 +135,7 @@ jobs:
           docker exec ictpbx-ci supervisorctl status || true
           # A php-fpm that dies at start leaves nothing in the logs; run it once
           # in the foreground to print why.
-          if ! docker exec ictpbx-ci supervisorctl status php-fpm 2>/dev/null | grep -q RUNNING; then
+          if docker exec ictpbx-ci supervisorctl status php-fpm 2>/dev/null | grep -qE 'FATAL|BACKOFF|EXITED'; then
             docker exec ictpbx-ci timeout 5 /usr/sbin/php-fpm --nodaemonize 2>&1 | tail -20 || true
           fi
           docker logs ictpbx-ci 2>&1 | grep -vE '\[(NOTICE|INFO|DEBUG)\]' | tail -200

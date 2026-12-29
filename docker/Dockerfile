@@ -188,6 +188,18 @@ RUN set -e; A=/etc/freeswitch/autoload_configs \
  && sed -i 's|<!--\s*<load module="mod_curl"/>\s*-->|<load module="mod_curl"/>|' $A/modules.conf.xml \
  && (grep -q '<load module="mod_curl"/>' $A/modules.conf.xml || sed -i 's|</modules>|  <load module="mod_curl"/>\n</modules>|' $A/modules.conf.xml) \
  && (grep -q '<load module="mod_opus"/>' $A/modules.conf.xml || sed -i 's|</modules>|  <load module="mod_opus"/>\n</modules>|' $A/modules.conf.xml) \
+ # Call queues need mod_callcenter; this vanilla config leaves it commented out.
+ && sed -i 's|<!--\s*<load module="mod_callcenter"/>\s*-->|<load module="mod_callcenter"/>|' $A/modules.conf.xml \
+ && (grep -qE '^\s*<load module="mod_callcenter"/>' $A/modules.conf.xml || sed -i 's|</modules>|  <load module="mod_callcenter"/>\n</modules>|' $A/modules.conf.xml) \
+ # Comment out modules this image does not ship (verto, rtc, av, ...), which
+ # would otherwise log a CRIT error on every start, then make sure the ones
+ # ICTPBX needs are both installed and enabled.
+ && for m in $(sed -n -E 's|^\s*<load module="(mod_[a-z0-9_]+)"/>.*|\1|p' $A/modules.conf.xml); do \
+      [ -f /usr/lib64/freeswitch/mod/$m.so ] || sed -i -E "s|^(\s*)<load module=\"$m\"/>|\1<!-- <load module=\"$m\"/> not in this image -->|" $A/modules.conf.xml; \
+    done \
+ && for m in mod_sofia mod_lua mod_curl mod_opus mod_callcenter mod_voicemail mod_conference mod_local_stream mod_event_socket; do \
+      grep -qE "^\s*<load module=\"$m\"/>" $A/modules.conf.xml || { echo "$m is not enabled" >&2; exit 1; }; \
+    done \
  && sed -i 's|<!--<param name="url" value="http://127.0.0.1/app/xml_cdr/xml_cdr_import.php"/>-->|<param name="url" value="http://127.0.0.1/app/xml_cdr/xml_cdr_import.php"/>|' $A/xml_cdr.conf.xml \
  && sed -i -e 's|<!--\s*<param name="sessions-per-second"[^/]*/>\s*-->|<param name="sessions-per-second" value="100"/>|' \
            -e 's|<param name="sessions-per-second" value="[0-9]*"/>|<param name="sessions-per-second" value="100"/>|' $A/switch.conf.xml \
