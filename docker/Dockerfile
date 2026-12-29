@@ -17,7 +17,7 @@ FROM node:16-bullseye AS gui
 # ictinnovations/ictpbx-community-edition-gui. tools/mirror-ce.sh rewrites this
 # line to the commit it just pushed, so the panel always matches the backend it
 # was published with. Override with --build-arg to build a different revision.
-ARG GUI_REF=b8b79d629c42c919f5bfa5569dd2937bdfd30b02
+ARG GUI_REF=9b9306bea90debb022641891e47177e4ecb2b74d
 
 WORKDIR /build
 RUN case "$GUI_REF" in (*[!0-9a-f]*|"") echo "GUI_REF must be a commit SHA, got '$GUI_REF'"; exit 1;; esac \
