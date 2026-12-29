@@ -188,6 +188,8 @@ class Voicemail
     if ($delete) {
       if (file_exists($dp_file))  @unlink($dp_file);
       if (file_exists($dir_file)) @unlink($dir_file);
+      // An extension with this number carried the box's settings; drop them.
+      self::refresh_extension($this->domain_uuid, (string)$this->voicemail_id);
     } else {
       // mod_voicemail resolves the mailbox with a domain-scoped directory lookup, and
       // every voicemail <user> lives inside the single <domain> wrapper the FreeSWITCH
@@ -197,10 +199,6 @@ class Voicemail
       $domain      = $fpbx_domain;
       $vm_id    = htmlspecialchars((string)$this->voicemail_id, ENT_XML1, 'UTF-8');
       $e_dom    = htmlspecialchars($domain, ENT_XML1, 'UTF-8');
-      $vm_pass  = htmlspecialchars((string)($this->voicemail_password ?: $this->voicemail_id), ENT_XML1, 'UTF-8');
-      $vm_email = htmlspecialchars((string)($this->voicemail_mail_to ?: ''), ENT_XML1, 'UTF-8');
-      $attach   = ($this->voicemail_file === 'attach') ? 'true' : 'false';
-      $keep     = ($this->voicemail_local_after_email) ? 'true' : 'false';
 
       // Dialplan entry: route *99<id> to voicemail app
       if (!is_dir($dp_dir)) @mkdir($dp_dir, 0755, true);
@@ -212,21 +210,9 @@ class Voicemail
       $dp_xml .= "    </condition>\n  </extension>\n</include>\n";
       file_put_contents($dp_file, $dp_xml);
 
-      // Directory entry: plain <user> element, included by ictcore_voicemails.xml inside <users> block
-      if (!is_dir($dir_dir)) @mkdir($dir_dir, 0755, true);
-      $dir_xml  = "<user id=\"{$vm_id}\">\n";
-      $dir_xml .= "  <params>\n";
-      $dir_xml .= "    <param name=\"vm-password\" value=\"{$vm_pass}\"/>\n";
-      $dir_xml .= "    <param name=\"vm-mailto\" value=\"{$vm_email}\"/>\n";
-      $dir_xml .= "    <param name=\"vm-attach-file\" value=\"{$attach}\"/>\n";
-      $dir_xml .= "    <param name=\"vm-keep-local-after-email\" value=\"{$keep}\"/>\n";
-      $dir_xml .= "  </params>\n";
-      $dir_xml .= "  <variables>\n";
-      $dir_xml .= "    <variable name=\"domain_name\" value=\"{$e_dom}\"/>\n";
-      $dir_xml .= "    <variable name=\"user_context\" value=\"ictcore\"/>\n";
-      $dir_xml .= "  </variables>\n";
-      $dir_xml .= "</user>\n";
-      file_put_contents($dir_file, $dir_xml);
+      // Directory entry for the box itself, or its settings on the extension that
+      // shares its number (see resync_box()).
+      self::resync_box($this->domain_uuid, (string)$this->voicemail_id, true);
     }
 
     @touch('/etc/freeswitch/dialplan/ictcore.xml');
@@ -240,6 +226,99 @@ class Voicemail
       }
     } catch (\Throwable $ex) {
       Corelog::log("Voicemail reloadxml failed: " . $ex->getMessage(), Corelog::WARNING);
+    }
+  }
+
+  /**
+   * The box's directory params (vm-password, vm-mailto, ...), or null when the
+   * domain has no box with this id.
+   */
+  public static function directory_params($domain_uuid, string $voicemail_id): ?string
+  {
+    if (empty($domain_uuid) || $voicemail_id === '') return null;
+    $stmt = FpbxDomain::fpbx_db()->prepare(
+      "SELECT * FROM v_voicemails WHERE domain_uuid = ? AND voicemail_id = ? LIMIT 1");
+    $stmt->execute([$domain_uuid, $voicemail_id]);
+    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+    if (!$row) return null;
+
+    $e      = fn($s) => htmlspecialchars((string)$s, ENT_XML1, 'UTF-8');
+    $truthy = fn($v) => ($v === true || $v === 'true' || $v === 1 || $v === '1');
+    $pass   = $row['voicemail_password'] ?: $row['voicemail_id'];
+    $attach = (($row['voicemail_file'] ?? '') === 'attach') ? 'true' : 'false';
+    $keep   = $truthy($row['voicemail_local_after_email'] ?? false) ? 'true' : 'false';
+    return "    <param name=\"vm-password\" value=\"{$e($pass)}\"/>\n"
+         . "    <param name=\"vm-mailto\" value=\"{$e($row['voicemail_mail_to'] ?? '')}\"/>\n"
+         . "    <param name=\"vm-attach-file\" value=\"{$attach}\"/>\n"
+         . "    <param name=\"vm-keep-local-after-email\" value=\"{$keep}\"/>\n";
+  }
+
+  /**
+   * Write the directory entry for box $voicemail_id.
+   *
+   * A box may share its number with an extension (mailbox 1001 for extension 1001).
+   * Two <user id="1001"> in one domain made mod_voicemail check the PIN against the
+   * extension's entry, which had no vm-password, so every login failed. When a voice
+   * extension with that number has a directory entry, the box's params go on that
+   * entry instead (FpbxExtension::sync_fs_directory() asks directory_params()) and
+   * the box writes no user of its own. Otherwise the box gets its own entry.
+   *
+   * @param bool $refresh_extension rewrite the sharing extension's entry too; false
+   *             when the extension itself is the caller.
+   */
+  public static function resync_box($domain_uuid, string $voicemail_id, bool $refresh_extension = true): void
+  {
+    if (empty($domain_uuid) || $voicemail_id === '') return;
+    $stmt = FpbxDomain::fpbx_db()->prepare(
+      "SELECT voicemail_uuid FROM v_voicemails WHERE domain_uuid = ? AND voicemail_id = ? LIMIT 1");
+    $stmt->execute([$domain_uuid, $voicemail_id]);
+    $vm_uuid = $stmt->fetchColumn();
+    if (!$vm_uuid) return;
+
+    $domain   = FpbxDomain::get_domain_name($domain_uuid);
+    $dir_dir  = FpbxDomain::directory_path('voicemails', $domain);
+    $dir_file = $dir_dir . '/' . $vm_uuid . '.xml';
+
+    if (self::extension_entry($domain_uuid, $voicemail_id) !== null) {
+      if (file_exists($dir_file)) @unlink($dir_file);
+      if ($refresh_extension) self::refresh_extension($domain_uuid, $voicemail_id);
+      return;
+    }
+
+    $e = fn($s) => htmlspecialchars((string)$s, ENT_XML1, 'UTF-8');
+    if (!is_dir($dir_dir)) @mkdir($dir_dir, 0755, true);
+    file_put_contents($dir_file,
+      "<user id=\"{$e($voicemail_id)}\">\n"
+      . "  <params>\n" . self::directory_params($domain_uuid, $voicemail_id) . "  </params>\n"
+      . "  <variables>\n"
+      . "    <variable name=\"domain_name\" value=\"{$e($domain)}\"/>\n"
+      . "    <variable name=\"user_context\" value=\"ictcore\"/>\n"
+      . "  </variables>\n"
+      . "</user>\n");
+  }
+
+  /** uuid of the voice extension with this number that has a directory entry, else null. */
+  private static function extension_entry($domain_uuid, string $number): ?string
+  {
+    $stmt = FpbxDomain::fpbx_db()->prepare(
+      "SELECT extension_uuid FROM v_extensions WHERE domain_uuid = ? AND extension = ?");
+    $stmt->execute([$domain_uuid, $number]);
+    $dir = FpbxDomain::directory_path('fpbx_extensions', FpbxDomain::get_domain_name($domain_uuid));
+    foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $uuid) {
+      if (file_exists($dir . '/' . $uuid . '.xml')) return $uuid;
+    }
+    return null;
+  }
+
+  /** Rewrite the directory entry of the extension sharing this number, if any. */
+  private static function refresh_extension($domain_uuid, string $number): void
+  {
+    $uuid = self::extension_entry($domain_uuid, $number);
+    if ($uuid === null) return;
+    try {
+      (new FpbxExtension($uuid))->resync_directory();
+    } catch (\Throwable $ex) {
+      Corelog::log("Voicemail: refreshing extension {$number} failed: " . $ex->getMessage(), Corelog::WARNING);
     }
   }
 
