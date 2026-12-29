@@ -1,0 +1,6 @@
+.git
+.github
+# host-specific files, never baked into a public image
+etc/ictcore.conf
+etc/ssh/ib_node*
+**/*.bak

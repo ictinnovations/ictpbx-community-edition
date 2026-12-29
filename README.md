@@ -97,6 +97,96 @@ ICTCore PHP REST API  (/usr/ictcore)   ← [edition] mode = community
 
 ---
 
+## Run with Docker
+
+One image holds the whole PBX: FreeSWITCH, the ICTCore backend, the web panel, MariaDB and PostgreSQL. Image: [`ictinnovations/ictpbx`](https://hub.docker.com/r/ictinnovations/ictpbx) on Docker Hub, also at `ghcr.io/ictinnovations/ictpbx`.
+
+### Start it
+
+On a Linux server, host networking is the simplest way to run it, because SIP and audio then need no port mapping:
+
+```bash
+docker run -d --name ictpbx --network host --restart unless-stopped \
+  -v ictpbx-mysql:/var/lib/mysql \
+  -v ictpbx-pgsql:/var/lib/pgsql \
+  -v ictpbx-etc:/usr/ictcore/etc \
+  -v ictpbx-data:/usr/ictcore/data \
+  -v ictpbx-fs:/var/lib/freeswitch \
+  ictinnovations/ictpbx
+```
+
+The first start sets up both databases and takes a minute or two. Follow it with `docker logs -f ictpbx`.
+
+### First login
+
+Open `http://<server-ip>/` and sign in as **admin@ictcore.org**. The password is generated on the first start and printed in the log:
+
+```bash
+docker logs ictpbx 2>&1 | grep password
+```
+
+It is also saved inside the container at `/usr/ictcore/etc/initial-credentials.txt`. To choose it yourself, add `-e ADMIN_PASSWORD=...` (8 or more letters, digits or `. _ @ % + = : , -`) to the first `docker run`. Change it after logging in.
+
+### Ports to open
+
+| Port | Protocol | Used for |
+|------|----------|----------|
+| 80 | TCP | Web panel, REST API and the browser softphone's WebSocket |
+| 5080 | UDP + TCP | SIP for phones and softphones (Zoiper, Linphone, desk phones). There is no 5060 listener. |
+| 5070 | UDP + TCP | SIP for trunks (only if you add a SIP trunk) |
+| 16384-16583 | UDP | Call audio (RTP) |
+
+Open them in your firewall or cloud panel. Without the RTP range, calls connect but carry no audio.
+
+### Without host networking
+
+Use this on Docker Desktop, or when the container sits behind NAT. Publish the ports, and tell the PBX the public address phones use:
+
+```bash
+docker run -d --name ictpbx --restart unless-stopped \
+  -e PUBLIC_HOST=203.0.113.10 -e SIP_EXT_IP=203.0.113.10 \
+  -p 80:80 -p 5080:5080/udp -p 5080:5080/tcp -p 5070:5070/udp -p 5070:5070/tcp \
+  -p 16384-16583:16384-16583/udp \
+  -v ictpbx-mysql:/var/lib/mysql -v ictpbx-pgsql:/var/lib/pgsql \
+  -v ictpbx-etc:/usr/ictcore/etc -v ictpbx-data:/usr/ictcore/data -v ictpbx-fs:/var/lib/freeswitch \
+  ictinnovations/ictpbx
+```
+
+### Settings
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `PUBLIC_HOST` | the container's IP | Address users and phones reach the PBX at. Set it before the first start: it also names the SIP domain phones register to. |
+| `ADMIN_PASSWORD` | random | Admin password, applied on the first start only |
+| `SIP_EXT_IP` | auto | Public IP to advertise in SIP and SDP when behind NAT |
+| `RTP_START`, `RTP_END` | 16384, 16583 | Audio port range. Publish the same range. |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | none | SMTP server for outgoing mail such as fax to email, first start only |
+
+### What is kept
+
+The five volumes hold everything that must survive an upgrade: the MariaDB and PostgreSQL databases, configuration with the generated passwords and keys, PBX files the panel generates (extensions, IVRs, queues and so on), uploaded files, recordings, voicemail and music on hold.
+
+To upgrade, pull the new image and recreate the container with the same volumes:
+
+```bash
+docker pull ictinnovations/ictpbx
+docker rm -f ictpbx
+# then the same docker run command as before
+```
+
+### Browser softphone and HTTPS
+
+Phones and desktop softphones work over plain HTTP. The softphone built into the panel needs HTTPS, because browsers only allow the microphone on secure pages. Put a TLS reverse proxy (Caddy, nginx, Traefik) in front of port 80 and forward WebSocket upgrades for `/ws/`.
+
+### Useful commands
+
+```bash
+docker exec ictpbx ictpbx-fs-cli -x 'sofia status'   # FreeSWITCH console command
+docker exec ictpbx supervisorctl status              # state of each service
+```
+
+---
+
 ## Installation
 
 ### Quick Install — Full Stack (recommended)

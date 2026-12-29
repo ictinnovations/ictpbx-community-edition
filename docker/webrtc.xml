@@ -1,0 +1,23 @@
+<profile name="webrtc">
+  <settings>
+    <param name="user-agent-string" value="FreeSWITCH"/>
+    <param name="debug" value="0"/>
+    <param name="sip-port" value="5080"/>
+    <param name="ws-binding" value=":5066"/>
+    <param name="context" value="ictcore"/>
+    <param name="rtp-ip" value="$${local_ip_v4}"/>
+    <param name="sip-ip" value="$${local_ip_v4}"/>
+    <param name="ext-rtp-ip" value="auto-nat"/>
+    <param name="ext-sip-ip" value="auto-nat"/>
+    <param name="inbound-codec-prefs" value="opus,PCMA,PCMU"/>
+    <param name="outbound-codec-prefs" value="opus,PCMA,PCMU"/>
+    <param name="nonce-ttl" value="60"/>
+    <param name="auth-calls" value="true"/>
+    <param name="apply-nat-acl" value="nat.auto"/>
+    <param name="local-network-acl" value="localnet.auto"/>
+    <!-- force-register-domain deliberately unset: each tenant registers at its own SIP domain -->
+    <param name="enable-timer" value="false"/>
+    <param name="dtmf-type" value="rfc2833"/>
+    <param name="liberal-dtmf" value="true"/>
+  </settings>
+</profile>

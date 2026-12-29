@@ -1,0 +1,175 @@
+name: Docker
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      no_cache:
+        description: Rebuild without the layer cache, so the image picks up current OS and PHP security updates
+        type: boolean
+        default: false
+  # Weekly cache-free rebuild, so the published image does not keep old OS and PHP packages.
+  schedule:
+    - cron: '37 3 * * 1'
+
+env:
+  IMAGE: ghcr.io/ictinnovations/ictpbx
+  DOCKERHUB_IMAGE: docker.io/ictinnovations/ictpbx
+  ADMIN_PASSWORD: ci-smoke-Test-2026
+
+jobs:
+  image:
+    # This file is maintained in the commercial repository and synced here by
+    # tools/mirror-ce.sh; only the community repository builds and publishes.
+    if: github.repository == 'ictinnovations/ictpbx-community-edition'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: ictpbx:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          no-cache: ${{ github.event_name == 'schedule' || inputs.no_cache == true }}
+
+      # Named volumes, so the recreate step below proves data really lives in them.
+      - name: Boot the container
+        run: |
+          docker run -d --name ictpbx-ci \
+            -e ADMIN_PASSWORD="$ADMIN_PASSWORD" -e PUBLIC_HOST=127.0.0.1 \
+            -v ci-mysql:/var/lib/mysql -v ci-pgsql:/var/lib/pgsql \
+            -v ci-etc:/usr/ictcore/etc -v ci-data:/usr/ictcore/data -v ci-fs:/var/lib/freeswitch \
+            -p 8080:80 ictpbx:ci
+
+      # First boot loads two database schemas before the web server starts.
+      # Bail as soon as the container dies, and show why.
+      - name: Wait for the panel
+        run: |
+          for i in $(seq 1 72); do
+            if curl -fsS http://127.0.0.1:8080/ | grep -qi '<ngx-app'; then
+              echo "panel served after $((i * 5))s"; exit 0
+            fi
+            if [ -z "$(docker ps -q -f name=ictpbx-ci -f status=running)" ]; then
+              echo "container is no longer running"; break
+            fi
+            sleep 5
+          done
+          docker exec ictpbx-ci supervisorctl status || true
+          echo "panel never appeared"; exit 1
+
+      # The login page posts here. A token back means PHP, MariaDB, the seeded
+      # admin and the JWT keys all work.
+      - name: Sign in as admin
+        run: |
+          token=$(curl -fsS -X POST http://127.0.0.1:8080/api/authenticate \
+            -H 'Content-Type: application/json' \
+            -d "{\"username\":\"admin@ictcore.org\",\"password\":\"$ADMIN_PASSWORD\"}" | jq -r '.token // empty')
+          [ -n "$token" ] || { echo "no token returned"; exit 1; }
+          echo "TOKEN=$token" >> "$GITHUB_ENV"
+
+      # Every PBX module reads FusionPBX's PostgreSQL schema; this proves it loaded.
+      - name: Check a PBX endpoint
+        run: |
+          code=$(curl -s -o /tmp/ext.out -w '%{http_code}' -H "Authorization: Bearer $TOKEN" \
+            http://127.0.0.1:8080/api/fpbx_extensions)
+          echo "fpbx_extensions returned $code"
+          [ "$code" = "200" ] || { head -c 2000 /tmp/ext.out; exit 1; }
+
+      - name: Check FreeSWITCH, the SIP profiles and call queues
+        run: |
+          for i in $(seq 1 30); do
+            out=$(docker exec ictpbx-ci ictpbx-fs-cli -x 'sofia status' 2>/dev/null || true)
+            if echo "$out" | grep -q 'webrtc.*RUNNING' && echo "$out" | grep -q 'ictcore.*RUNNING'; then
+              echo "$out"; break
+            fi
+            [ "$i" -eq 30 ] && { echo "$out"; echo "SIP profiles never came up"; exit 1; }
+            sleep 10
+          done
+          docker exec ictpbx-ci ictpbx-fs-cli -x 'module_exists mod_callcenter' | grep -q true
+          docker exec ictpbx-ci ictpbx-fs-cli -x 'module_exists mod_voicemail' | grep -q true
+
+      # Throw the container away and start a new one on the same volumes: same
+      # signing key, and the admin password from the first boot still works.
+      - name: Recreate keeps data and keys
+        run: |
+          before=$(docker exec ictpbx-ci md5sum /usr/ictcore/etc/ssh/ib_node)
+          docker rm -f ictpbx-ci
+          docker run -d --name ictpbx-ci -e PUBLIC_HOST=127.0.0.1 \
+            -v ci-mysql:/var/lib/mysql -v ci-pgsql:/var/lib/pgsql \
+            -v ci-etc:/usr/ictcore/etc -v ci-data:/usr/ictcore/data -v ci-fs:/var/lib/freeswitch \
+            -p 8080:80 ictpbx:ci
+          for i in $(seq 1 36); do
+            curl -fsS http://127.0.0.1:8080/ >/dev/null 2>&1 && break
+            sleep 5
+          done
+          after=$(docker exec ictpbx-ci md5sum /usr/ictcore/etc/ssh/ib_node)
+          [ "$before" = "$after" ]
+          curl -fsS -X POST http://127.0.0.1:8080/api/authenticate \
+            -H 'Content-Type: application/json' \
+            -d "{\"username\":\"admin@ictcore.org\",\"password\":\"$ADMIN_PASSWORD\"}" | jq -e '.token' >/dev/null
+
+      - name: Container logs
+        if: always()
+        run: docker logs ictpbx-ci 2>&1 | tail -150
+
+      - name: Tear down
+        if: always()
+        run: docker rm -f ictpbx-ci || true
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - id: meta
+        if: github.event_name != 'pull_request'
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ${{ env.IMAGE }}
+            ${{ env.DOCKERHUB_IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          labels: |
+            org.opencontainers.image.title=ictpbx
+            org.opencontainers.image.description=ICTPBX Community Edition: open source IP PBX with a web panel. Extensions, IVR, ring groups, call queues, voicemail, conferences and fax.
+            org.opencontainers.image.vendor=ICT Innovations
+            org.opencontainers.image.url=https://ictpbx.com
+            org.opencontainers.image.licenses=MPL-2.0 AND MIT
+
+      - uses: docker/build-push-action@v6
+        if: github.event_name != 'pull_request'
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          no-cache: ${{ github.event_name == 'schedule' || inputs.no_cache == true }}
