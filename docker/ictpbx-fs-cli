@@ -1,0 +1,5 @@
+#!/bin/bash
+# fs_cli with the event socket password this container generated, e.g.
+#   docker exec ictpbx ictpbx-fs-cli -x 'sofia status'
+pass=$(sed -n '/^\[freeswitch\]/,/^\[/{s/^password[[:space:]]*=[[:space:]]*//p}' /usr/ictcore/etc/ictcore.conf | head -1)
+exec /usr/bin/fs_cli -H 127.0.0.1 -P 8021 -p "$pass" "$@"

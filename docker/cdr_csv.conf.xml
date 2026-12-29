@@ -1,0 +1,12 @@
+<configuration name="cdr_csv.conf" description="CDR CSV Format">
+  <settings>
+    <param name="default-template" value="ictcore"/>
+    <param name="rotate-on-hup" value="true"/>
+    <param name="legs" value="a"/>
+  </settings>
+  <templates>
+    <!-- ICTCore unified CDR template — parsed by /usr/ictcore/scripts/cdr_etl.php
+         into ictfax.cdr_lega (caller_number, destination, direction, call_type, ...) -->
+    <template name="ictcore">"${caller_id_name}","${caller_id_number}","${destination_number}","${context}","${start_stamp}","${answer_stamp}","${end_stamp}","${duration}","${billsec}","${hangup_cause}","${uuid}","${bleg_uuid}","${accountcode}","${last_app}","${call_direction}","${sip_network_ip}","${domain_name}"</template>
+  </templates>
+</configuration>
