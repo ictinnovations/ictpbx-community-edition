@@ -55,12 +55,14 @@ jobs:
             -p 8080:80 ictpbx:ci
 
       # First boot loads two database schemas before the web server starts.
-      # Bail as soon as the container dies, and show why.
+      # Ready means the panel is served AND PHP answers /api (502/503/000 mean
+      # httpd is up but php-fpm is not). Bail as soon as the container dies.
       - name: Wait for the panel
         run: |
           for i in $(seq 1 72); do
-            if curl -fsS http://127.0.0.1:8080/ | grep -qi '<ngx-app'; then
-              echo "panel served after $((i * 5))s"; exit 0
+            api=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/authenticate || true)
+            if curl -fsS http://127.0.0.1:8080/ 2>/dev/null | grep -qi '<ngx-app' && ! echo "$api" | grep -qE '^(000|502|503)$'; then
+              echo "panel and API served after $((i * 5))s (api $api)"; exit 0
             fi
             if [ -z "$(docker ps -q -f name=ictpbx-ci -f status=running)" ]; then
               echo "container is no longer running"; break
@@ -112,7 +114,8 @@ jobs:
             -v ci-etc:/usr/ictcore/etc -v ci-data:/usr/ictcore/data -v ci-fs:/var/lib/freeswitch \
             -p 8080:80 ictpbx:ci
           for i in $(seq 1 36); do
-            curl -fsS http://127.0.0.1:8080/ >/dev/null 2>&1 && break
+            api=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/authenticate || true)
+            curl -fsS http://127.0.0.1:8080/ >/dev/null 2>&1 && ! echo "$api" | grep -qE '^(000|502|503)$' && break
             sleep 5
           done
           after=$(docker exec ictpbx-ci md5sum /usr/ictcore/etc/ssh/ib_node)
@@ -123,7 +126,11 @@ jobs:
 
       - name: Container logs
         if: always()
-        run: docker logs ictpbx-ci 2>&1 | tail -150
+        # FreeSWITCH prints hundreds of NOTICE lines at start-up; drop them so
+        # the lines that explain a failure are not pushed out of the tail.
+        run: |
+          docker exec ictpbx-ci supervisorctl status || true
+          docker logs ictpbx-ci 2>&1 | grep -vE '\[(NOTICE|INFO|DEBUG)\]' | tail -200
 
       - name: Tear down
         if: always()
