@@ -188,3 +188,14 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           no-cache: ${{ github.event_name == 'schedule' || inputs.no_cache == true }}
+
+      # The Docker Hub overview page, from docker/README.dockerhub.md.
+      - name: Update the Docker Hub description
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ictinnovations/ictpbx
+          short-description: Open source IP PBX and fax server in one image. FreeSWITCH, ICTCore and a web panel.
+          readme-filepath: docker/README.dockerhub.md
