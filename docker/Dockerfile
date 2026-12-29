@@ -253,8 +253,11 @@ RUN rm -f /etc/httpd/conf.d/welcome.conf \
  && sed -i 's|^ErrorLog .*|ErrorLog /proc/self/fd/2|' /etc/httpd/conf/httpd.conf \
  && sed -i -E 's/^user = .*/user = ictcore/; s/^group = .*/group = ictcore/' /etc/php-fpm.d/www.conf \
  && (grep -qE '^listen\.acl_users' /etc/php-fpm.d/www.conf \
-      && sed -i -E 's/^listen\.acl_users.*/listen.acl_users = apache,nginx,ictcore/' /etc/php-fpm.d/www.conf \
-      || echo 'listen.acl_users = apache,nginx,ictcore' >> /etc/php-fpm.d/www.conf) \
+      && sed -i -E 's/^listen\.acl_users.*/listen.acl_users = apache,ictcore/' /etc/php-fpm.d/www.conf \
+      || echo 'listen.acl_users = apache,ictcore' >> /etc/php-fpm.d/www.conf) \
+ # php-fpm refuses to start if any ACL user is missing (the stock "nginx" is
+ # not in this image), and php-fpm -t does not notice. Fail the build instead.
+ && for u in $(sed -n -E 's/^listen\.acl_users *= *//p' /etc/php-fpm.d/www.conf | tr ',' ' '); do id -u "$u" >/dev/null; done \
  && sed -i 's|^error_log = .*|error_log = /proc/self/fd/2|' /etc/php-fpm.conf \
  && mkdir -p /run/php-fpm \
  && chown -R ictcore:ictcore /usr/ictpbxx
