@@ -228,6 +228,15 @@ class FpbxExtension
       $params[$f] = $v;
     }
 
+    // The number before this save: a mailbox that shared the old number needs its
+    // own directory entry back once the extension moves away from it.
+    $old_number = null;
+    if (strpos($stmt->queryString, 'UPDATE') === 0) {
+      $q = $pdo->prepare("SELECT extension FROM v_extensions WHERE extension_uuid = ?");
+      $q->execute([$this->extension_uuid]);
+      $old_number = $q->fetchColumn() ?: null;
+    }
+
     try {
       $stmt->execute($params);
     } catch (\PDOException $e) {
@@ -253,6 +262,9 @@ class FpbxExtension
        'email' => $this->fax_email ?? '']);
 
     $this->sync_fs_directory(false);
+    if ($old_number !== null && (string)$old_number !== (string)$this->extension) {
+      Voicemail::resync_box($this->domain_uuid, (string)$old_number, false);
+    }
     try { \ICT\Core\Realtime::run_cmd('reloadxml'); } catch (\Throwable $e) { /* non-fatal */ }
 
     return $this->extension_uuid;
@@ -357,6 +369,8 @@ class FpbxExtension
       if (file_exists($ext_file)) {
         @unlink($ext_file);
       }
+      // A mailbox sharing this number lived on this entry; give it its own again.
+      Voicemail::resync_box($this->domain_uuid, (string)$this->extension, false);
       // Rewriting the wrapper also changes its mtime, which is what makes FreeSWITCH
       // re-expand the include globs on the next reloadxml.
       FpbxDomain::write_directory_wrapper();
@@ -368,6 +382,7 @@ class FpbxExtension
       if (file_exists($ext_file)) {
         @unlink($ext_file);
       }
+      Voicemail::resync_box($this->domain_uuid, (string)$this->extension, false);
       FpbxDomain::write_directory_wrapper();
       return;
     }
@@ -394,11 +409,17 @@ class FpbxExtension
     $dial_param = ($follow_me === null) ? ''
       : '    <param name="dial-string" value="' . htmlspecialchars($follow_me, ENT_XML1) . '"/>' . "\n";
 
+    // A mailbox with the same number is reached through this entry: one <user> per
+    // number, or mod_voicemail checks the PIN against the wrong one (see
+    // Voicemail::resync_box()).
+    $vm_params = Voicemail::directory_params($this->domain_uuid, (string)$this->extension) ?? '';
+
     file_put_contents($ext_file,
       '<user id="' . $ext . '">' . "\n" .
       '  <params>' . "\n" .
       '    <param name="password" value="' . $pass . '"/>' . "\n" .
       $dial_param .
+      $vm_params .
       '  </params>' . "\n" .
       '  <variables>' . "\n" .
       '    <variable name="user_context" value="ictcore"/>' . "\n" .
@@ -408,6 +429,9 @@ class FpbxExtension
       '  </variables>' . "\n" .
       '</user>' . "\n"
     );
+
+    // The mailbox's own entry would now duplicate this one; remove it.
+    Voicemail::resync_box($this->domain_uuid, (string)$this->extension, false);
 
     // Regenerate the wrapper: picks up a brand-new tenant's domain block and gives
     // FreeSWITCH the mtime change it needs to re-expand the globs.

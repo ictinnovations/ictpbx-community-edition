@@ -279,26 +279,10 @@ class CallQueue
 
     if ($delete) {
       if (file_exists($dp_file)) @unlink($dp_file);
-    } else {
-      if (!is_dir($dp_dir)) @mkdir($dp_dir, 0755, true);
-      $e        = fn($s) => htmlspecialchars((string)$s, ENT_XML1, 'UTF-8');
-      $ext      = $e($this->queue_extension ?? '');
-      $nm       = $e($this->queue_name ?? 'queue_' . $this->call_center_queue_uuid);
-      $domain   = FpbxDomain::get_domain_name($this->domain_uuid); // 'default' when the domain is gone -- sync_callcenter_conf() must use the same fallback
-      $q_data   = $e($this->queue_name . '@' . $domain);
-
-      $xml  = '<?xml version="1.0" encoding="utf-8"?>' . "\n<include>\n";
-      $xml .= "  <extension name=\"{$nm}\" continue=\"false\" uuid=\"{$e($this->call_center_queue_uuid)}\">\n";
-      $xml .= "    <condition field=\"destination_number\" expression=\"^{$ext}\$\">\n";
-      $xml .= "      <action application=\"answer\"/>\n";
-      $xml .= "      <action application=\"callcenter\" data=\"{$q_data}\"/>\n";
-      $xml .= "    </condition>\n  </extension>\n</include>\n";
-
-      file_put_contents($dp_file, $xml);
     }
 
-    // Regenerate callcenter.conf.xml with all queues from PG so mod_callcenter
-    // knows about the queue configuration after reload.
+    // Regenerate callcenter.conf.xml and every queue's dialplan file from PG,
+    // so mod_callcenter and the dialplan always agree on each queue's name.
     $this->sync_callcenter_conf($pdo);
 
     @touch('/etc/freeswitch/dialplan/ictcore.xml');
@@ -311,6 +295,19 @@ class CallQueue
     } catch (\Throwable $ex) {
       Corelog::log("CallQueue reload failed: " . $ex->getMessage(), Corelog::WARNING);
     }
+  }
+
+  /**
+   * The queue's name inside mod_callcenter: its number, not its display name.
+   * The callcenter app splits its argument on spaces, so a display name such as
+   * "Sales queue" made every call fail with "Queue Sales not found". The number
+   * is unique in its domain and has no spaces (FusionPBX names queues the same
+   * way). The uuid stands in for a queue saved without a number.
+   */
+  public static function fs_queue_name($queue_extension, $queue_uuid, $domain): string
+  {
+    $id = trim((string)$queue_extension) !== '' ? trim((string)$queue_extension) : (string)$queue_uuid;
+    return $id . '@' . ($domain ?: 'default');
   }
 
   public static function sync_callcenter_conf($pdo)
@@ -344,7 +341,7 @@ class CallQueue
 
     foreach ($queues as $q) {
       $domain   = $q['domain_name'] ?: 'default';
-      $q_name   = $e($q['queue_name'] . '@' . $domain);
+      $q_name   = $e(self::fs_queue_name($q['queue_extension'] ?? '', $q['call_center_queue_uuid'], $domain));
       $strategy = $e($q['queue_strategy'] ?? 'ring-all');
       $moh      = $e($q['queue_moh_sound'] ?? 'local_stream://moh');
       $max_wait = (int)($q['queue_max_wait_time'] ?? 0);
@@ -401,16 +398,19 @@ class CallQueue
 
     $xml .= "\t</agents>\n\t<tiers>\n";
 
+    $queue_by_uuid = [];
+    foreach ($queues as $q) {
+      $queue_by_uuid[$q['call_center_queue_uuid']] = $q;
+    }
+
     foreach ($tiers as $t) {
-      // Find queue domain for @domain suffix
-      $q_domain = '';
-      foreach ($queues as $q) {
-        if ($q['call_center_queue_uuid'] === $t['call_center_queue_uuid']) {
-          $q_domain = '@' . ($q['domain_name'] ?: 'default');
-          break;
-        }
+      // Name the queue from its own row: the tier's copied queue_name goes stale
+      // on rename. A tier whose queue is gone has nothing to attach to.
+      $q = $queue_by_uuid[$t['call_center_queue_uuid']] ?? null;
+      if ($q === null) {
+        continue;
       }
-      $t_queue  = $e($t['queue_name'] . $q_domain);
+      $t_queue  = $e(self::fs_queue_name($q['queue_extension'] ?? '', $q['call_center_queue_uuid'], $q['domain_name'] ?: 'default'));
       $t_agent  = $e($t['agent_name']);
       $t_level  = (int)($t['tier_level'] ?? 1);
       $t_pos    = (int)($t['tier_position'] ?? 1);
@@ -422,6 +422,46 @@ class CallQueue
     $xml .= "\t</tiers>\n</configuration>\n";
 
     file_put_contents($conf_file, $xml);
+
+    self::write_queue_dialplans($queues);
+  }
+
+  /**
+   * One dialplan file per queue, named <uuid>.xml, rewritten from the same rows
+   * as callcenter.conf.xml so the name the dialplan asks for is always the name
+   * mod_callcenter loaded. Files of queues that no longer exist are removed.
+   */
+  private static function write_queue_dialplans(array $queues)
+  {
+    $dp_dir = '/usr/ictcore/etc/freeswitch/dialplan/call_queues';
+    if (!is_dir($dp_dir)) @mkdir($dp_dir, 0755, true);
+    $e = fn($s) => htmlspecialchars((string)$s, ENT_XML1, 'UTF-8');
+
+    $keep = [];
+    foreach ($queues as $q) {
+      $uuid = (string)$q['call_center_queue_uuid'];
+      $ext  = trim((string)($q['queue_extension'] ?? ''));
+      if ($ext === '') {
+        continue; // nothing to dial
+      }
+      $domain = $q['domain_name'] ?: 'default';
+      $nm     = $e($q['queue_name'] ?: 'queue_' . $uuid);
+      $q_data = $e(self::fs_queue_name($ext, $uuid, $domain));
+
+      $xml  = '<?xml version="1.0" encoding="utf-8"?>' . "\n<include>\n";
+      $xml .= "  <extension name=\"{$nm}\" continue=\"false\" uuid=\"{$e($uuid)}\">\n";
+      $xml .= "    <condition field=\"destination_number\" expression=\"^{$e($ext)}\$\">\n";
+      $xml .= "      <action application=\"answer\"/>\n";
+      $xml .= "      <action application=\"callcenter\" data=\"{$q_data}\"/>\n";
+      $xml .= "    </condition>\n  </extension>\n</include>\n";
+
+      file_put_contents($dp_dir . '/' . $uuid . '.xml', $xml);
+      $keep[$uuid . '.xml'] = true;
+    }
+
+    foreach (glob($dp_dir . '/*.xml') ?: [] as $f) {
+      if (!isset($keep[basename($f)])) @unlink($f);
+    }
   }
 
   private static function generate_uuid()
