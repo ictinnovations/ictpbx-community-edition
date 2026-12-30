@@ -1,5 +1,7 @@
 # ICTPBX Community Edition
 
+**Developed by [ICT Innovations](https://ictinnovations.com/?utm_source=dockerhub&utm_medium=referral&utm_campaign=oss&utm_content=ictpbx)** · [All our open source projects](https://ictinnovations.com/projects/?utm_source=dockerhub&utm_medium=referral&utm_campaign=oss&utm_content=ictpbx)
+
 A phone system and a fax server you run with one `docker run`. Desk phones and softphones register to it, callers get an IVR, calls ring groups and queues, missed calls go to voicemail, and faxes arrive by email, all managed from one web panel.
 
 Everything is in this image: [FreeSWITCH](https://freeswitch.com) for calls and media, [ICTCore](https://github.com/ictinnovations/ictcore) for the call logic and REST API, the FusionPBX configuration schema, the Angular web panel, MariaDB and PostgreSQL. Single tenant, free, MPL 2.0. Source: [ictinnovations/ictpbx-community-edition](https://github.com/ictinnovations/ictpbx-community-edition).
@@ -99,3 +101,9 @@ Need several customers on one system, branding or billing? That is the Service P
 docker exec ictpbx ictpbx-fs-cli -x 'sofia status'   # FreeSWITCH console command
 docker exec ictpbx supervisorctl status              # state of each service
 ```
+
+---
+
+## About ICT Innovations
+
+[ICT Innovations](https://ictinnovations.com/?utm_source=dockerhub&utm_medium=referral&utm_campaign=oss&utm_content=ictpbx) has been building open source telephony and business software since 2005, including ICTCore, ICTFax, ICTPBX, ICTDialer, ICTHospital and ICTSchool. Installation, support and commercial editions are available for most projects. See the full list at [ictinnovations.com/projects](https://ictinnovations.com/projects/?utm_source=dockerhub&utm_medium=referral&utm_campaign=oss&utm_content=ictpbx).
